@@ -15,7 +15,7 @@ bool InputFileList::getDataFileName(size_t dataFileIndex, std::string & fileName
 		dataFileIndex = dataFileIndex % dataFileNames_.size();
 		break;
 	case OutOfRangeMode::Clamp:
-		dataFileIndex = std::max(dataFileIndex, dataFileNames_.size()-1);
+		dataFileIndex = std::min(dataFileIndex, dataFileNames_.size()-1);
 		break;
 	}
 	fileName = dataFileNames_[dataFileIndex];
@@ -76,9 +76,23 @@ namespace detail {
 double get_time(const std::string & f)
 {
 	// format: /folder/data@iteration.case
-	// Locate @ character
-	double ret;
-	std::stringstream ss(f.substr(f.find_first_of('@')+1));
+	// Locate @ character; if absent, parse the trailing number of the file stem
+	std::string s;
+	std::string::size_type at = f.find_last_of('@');
+	if(at != std::string::npos)
+		s = f.substr(at+1);
+	else {
+		s = f;
+		std::string::size_type dot = s.find_last_of('.');
+		if(dot != std::string::npos)
+			s = s.substr(0, dot);
+		std::string::size_type lastNonDigit = s.find_last_not_of("0123456789");
+		s = (lastNonDigit == std::string::npos) ? s : s.substr(lastNonDigit+1);
+		if(s.empty())
+			s = f;
+	}
+	double ret = 0;
+	std::stringstream ss(s);
 	ss >> ret;
 	return ret;
 }

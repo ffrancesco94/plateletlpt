@@ -1,6 +1,8 @@
 #ifndef MODEL_H_
 #define MODEL_H_
 #include <memory>
+#include <thread>
+#include <exception>
 #include "macros.h"
 #include <Eigen/Dense>
 #include "Fluid.h"
@@ -71,7 +73,14 @@ private:
 	void updateParticleMomentumAndActivation(Particle * p);
 	void updateParticlePosition(Particle * p, scalar, scalar, int collCount = 0);
 
+	// Background prefetch of the next data file (used when substeps == 1)
+	void launchPrefetch(const std::string & fileName);
+	void joinPrefetch();
+
 	bool isDone_ = false;
+	bool firstDataRead_ = false;
+	std::thread prefetchThread_{};
+	std::exception_ptr prefetchError_{nullptr};
 	int substeps_ = 1;
 	int iteration_ = 0;
 	int nextParticleId_ = 0;

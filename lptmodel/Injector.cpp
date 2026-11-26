@@ -56,12 +56,12 @@ void BoxInjector::fromJSON(const json & jsonObject)
 {
 	Injector::fromJSON(jsonObject);
 
-	x0() = jsonGetOrDefault(jsonObject, "x0", 0);
-	x1() = jsonGetOrDefault(jsonObject, "x1", 0);
-	y0() = jsonGetOrDefault(jsonObject, "y0", 0);
-	y1() = jsonGetOrDefault(jsonObject, "y1", 0);
-	z0() = jsonGetOrDefault(jsonObject, "z0", 0);
-	z1() = jsonGetOrDefault(jsonObject, "z1", 0);
+	x0() = jsonGetOrDefault<scalar>(jsonObject, "x0", 0);
+	x1() = jsonGetOrDefault<scalar>(jsonObject, "x1", 0);
+	y0() = jsonGetOrDefault<scalar>(jsonObject, "y0", 0);
+	y1() = jsonGetOrDefault<scalar>(jsonObject, "y1", 0);
+	z0() = jsonGetOrDefault<scalar>(jsonObject, "z0", 0);
+	z1() = jsonGetOrDefault<scalar>(jsonObject, "z1", 0);
 }
 
 void BoxInjector::getInjectionPositions(scalar t, int numParticles, std::vector<Vector> & positions) const

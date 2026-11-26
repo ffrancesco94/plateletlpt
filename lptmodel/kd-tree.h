@@ -138,6 +138,12 @@ public:
   template <typename T_, const unsigned int D_, typename S_>
   friend std::ostream & operator << (std::ostream &out, const kd_tree<T_, D_, S_> &kdtree); ///< Output operator (save to stream).
 
+  // Flat bulk serialization (file format version 2): writes/reads the whole tree
+  // with a handful of large stream operations instead of one recursive
+  // per-node operation, which is much faster for trees with millions of nodes.
+  void write_flat(std::ostream &out) const; ///< Save to stream in flat binary format (version 2).
+  void read_flat(std::istream &in); ///< Load from stream in flat binary format (version 2). Throws an exception in case of error.
+
   // Kd-tree properties.
   unsigned int get_D() const { return D; } ///< Get the number of dimensions of the input data.
   unsigned int get_N() const { return num_elements; } ///< Get the number of elements stored in the tree.

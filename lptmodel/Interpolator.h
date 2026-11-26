@@ -45,7 +45,7 @@ public:
 	using KDVectorType = feature_vector<scalar, 3>;
 
 	UnstructuredPointInterpolator() : searchTree_(nullptr) { }
-	UnstructuredPointInterpolator(const UnstructuredPointInterpolator & rhs) : searchTree_(nullptr)
+	UnstructuredPointInterpolator(const UnstructuredPointInterpolator & rhs) : Interpolator(rhs), searchTree_(nullptr)
 	{
 		// Don't copy the search tree	
 	}
@@ -72,12 +72,27 @@ public:
 	
 	void writeSearchTree(std::ostream & out) const
 	{
-		out << searchTree();
+		// Flat bulk format (version 2): much faster than the recursive
+		// per-node serialization for large trees
+		searchTree().write_flat(out);
 	}
 	void readSearchTree(std::istream & in)
 	{
 		searchTree_.reset(new SearchTree);
-		in >> searchTree();
+
+		// Sniff the format version so that old (version 1, recursive) cache
+		// files can still be read
+		std::streampos start = in.tellg();
+		char header[6];
+		unsigned short version[2] = {0, 0};
+		in.read(header, 6);
+		in.read(reinterpret_cast<char *>(version), 2 * sizeof(unsigned short));
+		in.clear();
+		in.seekg(start);
+		if(in.good() && version[0] == 2)
+			searchTree().read_flat(in);
+		else
+			in >> searchTree();
 	}
 
 	bool getNearestNeighbor(const Vector & position, int & neighborIndex) const

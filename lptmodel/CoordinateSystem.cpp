@@ -70,7 +70,7 @@ void CoordinateSystem::positionToWorldFrame(scalar t, const Vector & pos, Vector
 
 void CoordinateSystem::positionToLocalFrame(scalar t, const Vector & pos, Vector & ret) const
 {
-	ret = pos - offset_;
-	getOrientation(t).apply_inv_rotation(pos, ret);
+	Vector translated = pos - offset_;
+	getOrientation(t).apply_inv_rotation(translated, ret);
 }		
 

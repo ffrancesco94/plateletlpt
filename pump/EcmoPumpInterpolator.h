@@ -15,25 +15,44 @@ class EcmoPumpInterpolator : public UnstructuredPointInterpolator
 public:
 	EcmoPumpInterpolator() : hasRead_(false) { }
 
+	// Copy constructor used by clone(): do not copy the (potentially huge)
+	// field arrays, they are filled in by readData()
+	EcmoPumpInterpolator(const EcmoPumpInterpolator & rhs) : UnstructuredPointInterpolator(rhs), hasRead_(false) { }
+
 	void readData(std::string fileName) override
 	{
+		// Skip if this file is already loaded (happens e.g. when the end of
+		// the file list is reached and files are repeated)
+		if(hasRead_ && fileName == lastFileName_)
+			return;
+
 		std::string	cacheFileName = fileName.substr(0, fileName.find_last_of('.')) + ".dat";
 
 		// Try to read the cache file
-		std::ifstream in(cacheFileName.c_str(), std::ios::binary);
-		if(in.good()) {
-			// Cache file was successfully opened
-			std::cout << "   Cache file found, reading from " << cacheFileName << std::endl;
-			// Read search tree
-			this->readSearchTree(in);			
+		bool cacheOk = false;
+		{
+			std::ifstream in(cacheFileName.c_str(), std::ios::binary);
+			if(in.good()) {
+				// Cache file was successfully opened
+				std::cout << "   Cache file found, reading from " << cacheFileName << std::endl;
+				try {
+					// Read search tree
+					this->readSearchTree(in);
 
-			// Read point data
-			read_from_stream(in, velocity_);
-			read_from_stream(in, shearRate_);
-			if (this->computeVorticity())
-				read_from_stream(in, vorticity_);
-			in.close();
-	 	} else {
+					// Read point data
+					read_from_stream(in, velocity_);
+					read_from_stream(in, shearRate_);
+					if (this->computeVorticity())
+						read_from_stream(in, vorticity_);
+					cacheOk = true;
+				} catch(const std::exception & e) {
+					std::cerr << "   Cache file " << cacheFileName << " could not be read (" << e.what()
+					          << "), falling back to " << fileName << std::endl;
+				}
+				in.close();
+			}
+		}
+		if( ! cacheOk) {
 			// Read ensight data
 			std::cout << "   Reading data" << std::endl;
 			vtkSmartPointer<vtkXMLUnstructuredGridReader> reader = vtkSmartPointer<vtkXMLUnstructuredGridReader>::New();
@@ -105,6 +124,7 @@ public:
 		}
 
 		hasRead_ = true;
+		lastFileName_ = fileName;
 	}
 
 	virtual bool hasData() const { return hasRead_; }
@@ -145,33 +165,20 @@ public:
 			velocity /= weightSum;
 			vorticity /= weightSum;
 			return true;
-		} else {
-			// Fall back to nearest neighbor
-			int pointIndx;
-			if(this->getNearestNeighbor(position, pointIndx)) {
-				velocity = velocity_.row(pointIndx);
-				vorticity = vorticity_.row(pointIndx);
-				shear(0, 0) = shearRate_(pointIndx, 0);
-				shear(0, 1) = shearRate_(pointIndx, 1);
-				shear(0, 2) = shearRate_(pointIndx, 2);
-				shear(1, 1) = shearRate_(pointIndx, 3);
-				shear(1, 2) = shearRate_(pointIndx, 4);
-				shear(2, 2) = shearRate_(pointIndx, 5);
-
-				shear(1, 0) = shear(0, 1);
-				shear(2, 0) = shear(0, 2);
-				shear(2, 1) = shear(1, 2);
-
-				return true;
-			}
 		}
 
-		std::cerr << "Interpolation failed" << std::endl;
+		// No data points within maxSearchRadius: the particle is outside the
+		// fluid domain. Report failure so that the model can remove the particle
+		// (falling back to the nearest neighbor here would keep escaped
+		// particles alive and advect them indefinitely far outside the domain).
+		std::cerr << "Interpolation failed at position " << position.transpose()
+		          << " (no data points within max search radius)" << std::endl;
 		return false;
 	}
 
 private:
 	bool hasRead_;
+	std::string lastFileName_;
 	Eigen::Matrix<float, Eigen::Dynamic, 3> velocity_;
 	Eigen::Matrix<float, Eigen::Dynamic, 6> shearRate_;
 	Eigen::Matrix<float, Eigen::Dynamic, 3> vorticity_;

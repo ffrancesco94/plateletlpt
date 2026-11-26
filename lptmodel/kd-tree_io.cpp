@@ -26,8 +26,12 @@
 
 // Includes from STL and C standard library.
 #include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <typeinfo>
+#include <vector>
 
 // File serialization settings.
 template <typename T, const unsigned int D, typename S> const char *kd_tree<T, D, S>::file_header = "kdtree";
@@ -298,4 +302,226 @@ bool kd_tree<T, D, S>::kd_leaf::write_to_binary_stream(std::ostream &out) {
   if (!out.good())
     return false;
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Flat bulk serialization (file format version 2).
+//
+// All tree nodes are stored as fixed-size 16-byte records in a single array
+// (pre-order), so the whole tree is written/read with one bulk stream
+// operation instead of millions of tiny per-node reads/writes.
+//
+// Record layout:
+//   branch: { flags = is_leaf (axis + child-type bits), split_value, left_record_index, right_record_index }
+//   leaf:   { flags = 0xFFFFFFFF, 0, first_index, num_elements }
+// ---------------------------------------------------------------------------
+namespace kdtree_flat_detail {
+
+template <typename T, const unsigned int D, typename S>
+struct flat_record {
+	uint32_t flags;
+	float split_value;
+	uint32_t child_a;
+	uint32_t child_b;
+};
+
+static const uint32_t leaf_marker = 0xFFFFFFFFu;
+
+} // namespace kdtree_flat_detail
+
+template <typename T, const unsigned int D, typename S>
+void kd_tree<T, D, S>::write_flat(std::ostream &out) const {
+
+	typedef kdtree_flat_detail::flat_record<T, D, S> rec_type;
+
+	// Write header (same as version 1, but with version number 2).
+	out.write(file_header, file_header_length);
+	const unsigned short version[2] = { 2, 0 };
+	out.write(reinterpret_cast<const char *>(version), 2 * sizeof(unsigned short));
+
+	unsigned short name_length = strlen(typeid(T).name());
+	out.write(reinterpret_cast<const char *>(&name_length), sizeof(unsigned short));
+	out.write(typeid(T).name(), name_length);
+
+	const unsigned int D_ = D;
+	out.write(reinterpret_cast<const char *>(&D_), sizeof(unsigned int));
+
+	// Write number of elements, permutation and data in bulk.
+	out.write(reinterpret_cast<const char *>(&num_elements), sizeof(unsigned int));
+	out.write(reinterpret_cast<const char *>(permutation), num_elements * sizeof(unsigned int));
+	out.write(reinterpret_cast<const char *>(data), num_elements * sizeof(kd_point));
+
+	// Flatten the tree into records (pre-order). Returns the record index of the node.
+	std::vector<rec_type> recs;
+	recs.reserve(2 * (num_elements / 32 + 2));
+	std::function<uint32_t(const kd_node *)> append_node = [&](const kd_node * n) -> uint32_t {
+		uint32_t my_index = (uint32_t) recs.size();
+		recs.push_back(rec_type());
+
+		uint32_t left_index, right_index;
+		if(n->is_leaf & kd_node::left_bit) {
+			const kd_leaf * l = n->left_leaf;
+			left_index = (uint32_t) recs.size();
+			rec_type r;
+			r.flags = kdtree_flat_detail::leaf_marker;
+			r.split_value = 0.f;
+			r.child_a = l->first_index;
+			r.child_b = l->num_elements;
+			recs.push_back(r);
+		} else {
+			left_index = append_node(n->left_branch);
+		}
+		if(n->is_leaf & kd_node::right_bit) {
+			const kd_leaf * l = n->right_leaf;
+			right_index = (uint32_t) recs.size();
+			rec_type r;
+			r.flags = kdtree_flat_detail::leaf_marker;
+			r.split_value = 0.f;
+			r.child_a = l->first_index;
+			r.child_b = l->num_elements;
+			recs.push_back(r);
+		} else {
+			right_index = append_node(n->right_branch);
+		}
+
+		rec_type & r = recs[my_index];
+		r.flags = n->is_leaf;
+		r.split_value = n->split_value;
+		r.child_a = left_index;
+		r.child_b = right_index;
+		return my_index;
+	};
+	if(root)
+		append_node(root);
+
+	// Write all records in one bulk operation.
+	const uint32_t num_records = (uint32_t) recs.size();
+	out.write(reinterpret_cast<const char *>(&num_records), sizeof(uint32_t));
+	if(num_records > 0)
+		out.write(reinterpret_cast<const char *>(recs.data()), num_records * sizeof(rec_type));
+
+	// Write the signature value.
+	out.write(reinterpret_cast<const char *>(&signature), sizeof(unsigned short));
+}
+
+template <typename T, const unsigned int D, typename S>
+void kd_tree<T, D, S>::read_flat(std::istream &in) {
+
+	typedef kdtree_flat_detail::flat_record<T, D, S> rec_type;
+	typedef typename kd_tree<T, D, S>::kd_point point_type;
+
+	// Read header.
+	char header[file_header_length + 1];
+	in.read(header, file_header_length);
+	header[file_header_length] = '\0';
+	if(!in.good())
+		throw std::runtime_error("error reading header data");
+	if(strcmp(header, file_header))
+		throw std::runtime_error("invalid kd-tree header");
+
+	unsigned short version[2];
+	in.read(reinterpret_cast<char *>(version), 2 * sizeof(unsigned short));
+	if(!in.good())
+		throw std::runtime_error("error reading version data");
+	if(version[0] != 2 || version[1] != 0)
+		throw std::runtime_error("unsupported kd-tree file version (expected 2.0)");
+
+	unsigned short name_length;
+	in.read(reinterpret_cast<char *>(&name_length), sizeof(unsigned short));
+	if(!in.good())
+		throw std::runtime_error("error reading type length data");
+	char type_name[name_length + 1];
+	in.read(type_name, name_length);
+	if(!in.good())
+		throw std::runtime_error("error reading type data");
+	type_name[name_length] = '\0';
+	if(strcmp(typeid(T).name(), type_name))
+		throw std::runtime_error("kd-tree type doesn't match");
+
+	unsigned int num_dimensions;
+	in.read(reinterpret_cast<char *>(&num_dimensions), sizeof(unsigned int));
+	if(!in.good() || num_dimensions != D)
+		throw std::runtime_error("invalid number of dimensions in kd-tree file");
+
+	// Release any previous kd-tree.
+	release();
+
+	// Read number of elements.
+	in.read(reinterpret_cast<char *>(&num_elements), sizeof(unsigned int));
+	if(!in.good() || num_elements == 0)
+		throw std::runtime_error("invalid number of elements in the tree");
+
+	// Allocate and read the permutation array in bulk.
+	permutation = new unsigned int[num_elements];
+	in.read(reinterpret_cast<char *>(permutation), num_elements * sizeof(unsigned int));
+	if(!in.good())
+		throw std::runtime_error("error reading kd-tree data permutation");
+
+	inverse_perm = new unsigned int[num_elements];
+	for(unsigned int i = 0; i < num_elements; ++i)
+		inverse_perm[permutation[i]] = i;
+
+	// Allocate and read the data array in bulk.
+	data = new point_type[num_elements];
+	in.read(reinterpret_cast<char *>(data), num_elements * sizeof(point_type));
+	if(!in.good())
+		throw std::runtime_error("error reading kd-tree data");
+
+	// Read all node records in one bulk operation.
+	uint32_t num_records;
+	in.read(reinterpret_cast<char *>(&num_records), sizeof(uint32_t));
+	if(!in.good())
+		throw std::runtime_error("error reading kd-tree record count");
+	std::vector<rec_type> recs(num_records);
+	if(num_records > 0)
+		in.read(reinterpret_cast<char *>(recs.data()), num_records * sizeof(rec_type));
+	if(!in.good())
+		throw std::runtime_error("error reading kd-tree records");
+
+	// First pass: allocate nodes/leaves and map record index -> pool index.
+	std::vector<kd_node *> nodes;
+	std::vector<kd_leaf *> leaves;
+	std::vector<uint32_t> rec_pool(num_records);
+	std::vector<char> rec_is_leaf(num_records);
+	nodes.reserve(num_records);
+	leaves.reserve(num_records);
+	for(uint32_t i = 0; i < num_records; ++i) {
+		if(recs[i].flags == kdtree_flat_detail::leaf_marker) {
+			rec_is_leaf[i] = 1;
+			rec_pool[i] = (uint32_t) leaves.size();
+			leaves.push_back(new kd_leaf(recs[i].child_a, recs[i].child_b));
+		} else {
+			rec_is_leaf[i] = 0;
+			rec_pool[i] = (uint32_t) nodes.size();
+			nodes.push_back(new kd_node());
+		}
+	}
+
+	// Second pass: fill in node contents and link children.
+	for(uint32_t i = 0; i < num_records; ++i) {
+		if(rec_is_leaf[i])
+			continue;
+		kd_node * n = nodes[rec_pool[i]];
+		n->is_leaf = recs[i].flags;
+		n->split_value = recs[i].split_value;
+		const uint32_t li = recs[i].child_a;
+		const uint32_t ri = recs[i].child_b;
+		if(rec_is_leaf[li])
+			n->left_leaf = leaves[rec_pool[li]];
+		else
+			n->left_branch = nodes[rec_pool[li]];
+		if(rec_is_leaf[ri])
+			n->right_leaf = leaves[rec_pool[ri]];
+		else
+			n->right_branch = nodes[rec_pool[ri]];
+	}
+
+	// Record 0 is the root.
+	root = nodes.empty() ? NULL : nodes[0];
+
+	// Read and check the signature value.
+	unsigned short sig;
+	in.read(reinterpret_cast<char *>(&sig), sizeof(unsigned short));
+	if(in.fail() || sig != signature)
+		throw std::runtime_error("error reading kd-tree signature");
 }

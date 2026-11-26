@@ -12,7 +12,30 @@
 
 Model::~Model()
 {
+	joinPrefetch();
 	clearParticles();
+}
+
+void Model::joinPrefetch()
+{
+	if(prefetchThread_.joinable()) {
+		prefetchThread_.join();
+		if(prefetchError_)
+			std::rethrow_exception(prefetchError_);
+	}
+}
+
+void Model::launchPrefetch(const std::string & fileName)
+{
+	joinPrefetch();
+	prefetchError_ = nullptr;
+	prefetchThread_ = std::thread([this, fileName]() {
+		try {
+			interpolatorNext_->readData(fileName);
+		} catch(...) {
+			prefetchError_ = std::current_exception();
+		}
+	});
 }
 
 void Model::clearParticles()
@@ -109,14 +132,31 @@ void Model::readDataAndUpdateInterpolators()
 					interpolatorNext_->readData(nextDataFileName);
 				}
 			} else {
-				// Only one substep, just use the iteration counter as file index
+				// Only one substep, just use the iteration counter as file index.
+				// The next data file is prefetched in a background thread so that
+				// disk I/O overlaps with the particle updates.
 				std::string currentDataFileName;
 				if( ! inputFileList().getDataFileName(iteration_, currentDataFileName)) {
 					// Reached end of file list
+					joinPrefetch();
 					isDone_ = true;
 					return;
 				}
-				interpolator_->readData(currentDataFileName);
+				if( ! firstDataRead_) {
+					interpolator_->readData(currentDataFileName);
+					firstDataRead_ = true;
+				} else {
+					joinPrefetch();
+					std::swap(interpolator_, interpolatorNext_);
+				}
+
+				// Prefetch the data for the next iteration
+				std::string nextDataFileName;
+				if(inputFileList().getDataFileName(iteration_+1, nextDataFileName)) {
+					if( ! interpolatorNext_)
+						interpolatorNext_.reset(interpolator_->clone());
+					launchPrefetch(nextDataFileName);
+				}
 			}
 		}
 	}
@@ -179,7 +219,7 @@ void Model::updateParticleMomentumAndActivation(Particle * p)
 			Matrix shear2;
 			Vector fluidVelocity2;	
 			Vector fluidVorticity2;			
-			if(!interpolatorNext_->interpolate(p->position(), fluidVelocity2, shear2, fluidVorticity)) {
+			if(!interpolatorNext_->interpolate(p->position(), fluidVelocity2, shear2, fluidVorticity2)) {
 				p->isAlive() = false;
 				return;
 			}
@@ -236,6 +276,16 @@ void Model::updateParticlePosition(Particle * p, scalar tCurrent, scalar tNext, 
 			Vector velocityImpactLocalFrame;
 			Vector3 normal1 = intersectionInfo.object->getNormal(intersectionInfo);
 			Vector normalLocalFrame(normal1.x, normal1.y, normal1.z);
+
+			// Nudge the particle slightly off the surface towards the side it came
+			// from: rays starting exactly on a triangle yield t = 0, which is
+			// rejected by findRayIntersection, so a particle left exactly on the
+			// wall would tunnel through it on the next step
+			Vector normalWorldFrame;
+			rayTracer.coordinateSystem().normalVectorToWorldFrame(tImpact, normalLocalFrame, normalWorldFrame);
+			scalar nudge = 1e-4f * (pos_end_rf - pos_start_rf).norm();
+			scalar side = (p->position() - pos_last).dot(normalWorldFrame) >= 0. ? 1. : -1.;
+			p->position() -= side * nudge * normalWorldFrame;
 
 			rayTracer.coordinateSystem().velocityToLocalFrame(tImpact, p->position(), p->velocity(), velocityImpactLocalFrame);
 			velocityImpactLocalFrame -= 2. * (velocityImpactLocalFrame.dot(normalLocalFrame)) * normalLocalFrame;
